@@ -77,6 +77,10 @@ function formatDateTime(date) {
     return `${formatDate(date)} ${formatTime(date)}`;
 }
 
+function formatDateTimeWithSeconds(date) {
+    return formatDate(date) + " " + formatTimeWithSeconds(date);
+}
+
 function localNowDateTime() {
     return dayjs().format('YYYY-MM-DD HH:mm:ss.SSSZZ');
 }
@@ -126,7 +130,7 @@ function formatSize(size) {
 
     if (size < 1024) {
         return `${size} KiB`;
-    }
+}
     else {
         return `${Math.round(size / 102.4) / 10} MiB`;
     }
@@ -484,7 +488,7 @@ function areObjectsEqual () {
     }
 
     return true;
-}
+    }
 
 function copyHtmlToClipboard(content) {
     const clipboardItem = new ClipboardItem({
@@ -493,7 +497,7 @@ function copyHtmlToClipboard(content) {
     });
 
     navigator.clipboard.write([clipboardItem]);
-}
+    }
 
 /**
  * @param {FNote} note
@@ -508,6 +512,7 @@ export default {
     parseDate,
     formatDateISO,
     formatDateTime,
+    formatDateTimeWithSeconds,
     formatTimeInterval,
     formatSize,
     localNowDateTime,
