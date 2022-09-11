@@ -30,13 +30,15 @@ RUN set -x \
     && rm -rf src/public/app
 
 # Some setup tools need to be kept
-RUN apk add --no-cache su-exec shadow
+#RUN apk add --no-cache su-exec shadow
 
 # Add application user and setup proper volume permissions
-RUN adduser -s /bin/false node; exit 0
+#RUN adduser -s /bin/false node; exit 0
+USER node
 
 # Start the application
 EXPOSE 8080
-CMD [ "./start-docker.sh" ]
+#CMD [ "./start-docker.sh" ]
+CMD [ "node", "./src/www" ]
 
 HEALTHCHECK --start-period=10s CMD exec su-exec node node docker_healthcheck.js
