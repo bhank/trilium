@@ -170,6 +170,12 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
         htmlSupport: {
             allow: JSON.parse(options.get("allowedHtmlTags"))
         },
+        typing: {
+            transformations: {
+                // Disable all automatic text transformations (smart quotes, arrows, etc.)
+                include: []
+            }
+        },
         removePlugins: getDisabledPlugins(),
         ...await getCkLocale(opts.uiLanguage)
     };
@@ -264,6 +270,9 @@ function getDisabledPlugins() {
     if (options.get("textNoteSlashCommandsEnabled") !== "true") {
         disabledPlugins.push("SlashCommand");
     }
+
+    // Disable Autoformat to prevent markdown-style shortcuts like *text* -> italic, **text** -> bold
+    disabledPlugins.push("Autoformat");
 
     return disabledPlugins;
 }
