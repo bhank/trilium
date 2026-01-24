@@ -54,3 +54,4 @@ scripts/translation/.language*.json
 
 .claude
 .pnpm-store
+apps/desktop/build/config.gypi
