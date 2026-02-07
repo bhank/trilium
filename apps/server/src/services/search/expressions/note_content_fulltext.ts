@@ -14,6 +14,7 @@ import {
     validateFuzzySearchTokens} from "../utils/text_utils.js";
 import Expression from "./expression.js";
 import preprocessContent from "./note_content_fulltext_preprocessor.js";
+import fts5 from "../../fts5.js";
 
 const ALLOWED_OPERATORS = new Set(["=", "!=", "*=*", "*=", "=*", "%=", "~=", "~*"]);
 
@@ -37,6 +38,51 @@ interface ConstructorOpts {
 }
 
 type SearchRow = Pick<NoteRow, "noteId" | "type" | "mime" | "content" | "isProtected">;
+
+/**
+ * Preprocess note content for search indexing/matching.
+ * Strips HTML tags, extracts text from mindmap/canvas JSON, and normalizes.
+ */
+export function preprocessNoteContent(content: string | Buffer, type: string, mime: string, raw: boolean = false): string {
+    content = normalize(content.toString());
+
+    if (type === "text" && mime === "text/html") {
+        if (!raw) {
+            // strip tags: preserve links and inline formatting tags with spaces for block tags
+            const linkTag = "a";
+            const inlineFormattingTags = ["b", "strong", "em", "i", "span", "big", "small", "font", "sub", "sup"];
+            content = striptags(content, [linkTag, ...inlineFormattingTags], " ");
+            content = striptags(content, [linkTag], "");
+            content = content.replace(/<\/a>/gi, "");
+        }
+
+        content = content.replace(/&nbsp;/g, " ");
+    } else if (type === "mindMap" && mime === "application/json") {
+        content = processMindmapContent(content);
+    } else if (type === "canvas" && mime === "application/json") {
+        interface Element {
+            type: string;
+            text?: string;
+            id: string;
+            [key: string]: any;
+        }
+
+        const canvasContent = JSON.parse(content);
+        const elements = canvasContent.elements;
+
+        if (Array.isArray(elements)) {
+            const texts = elements
+                .filter((element: Element) => element.type === "text" && element.text)
+                .map((element: Element) => element.text!);
+
+            content = normalize(texts.join(" "));
+        } else {
+            content = "";
+        }
+    }
+
+    return content.trim();
+}
 
 class NoteContentFulltextExp extends Expression {
     private operator: string;
@@ -79,7 +125,44 @@ class NoteContentFulltextExp extends Expression {
 
         const resultNoteSet = new NoteSet();
 
-        // Search through notes with content
+        // FTS5 fast path for *=* (contains) operator
+        if (this.operator === "*=*" && fts5.isReady()) {
+            const candidateNoteIds = fts5.searchNoteIds(this.tokens);
+
+            // Verify FTS5 candidates with the existing findInText logic for accurate substring matching
+            for (const noteId of candidateNoteIds) {
+                if (!inputNoteSet.hasNoteId(noteId) || !(noteId in becca.notes)) continue;
+
+                const row = sql.getRowOrNull<SearchRow>(
+                    `SELECT noteId, type, mime, content, isProtected
+                     FROM notes JOIN blobs USING (blobId)
+                     WHERE noteId = ? AND isDeleted = 0`,
+                    [noteId]
+                );
+
+                if (row) {
+                    this.findInText(row, inputNoteSet, resultNoteSet);
+                }
+            }
+
+            // Protected notes are excluded from FTS5 — scan them via brute-force
+            if (protectedSessionService.isProtectedSessionAvailable()) {
+                for (const row of sql.iterateRows<SearchRow>(`
+                        SELECT noteId, type, mime, content, isProtected
+                        FROM notes JOIN blobs USING (blobId)
+                        WHERE type IN ('text', 'code', 'mermaid', 'canvas', 'mindMap')
+                          AND isDeleted = 0 AND isProtected = 1
+                          AND LENGTH(content) < ${MAX_SEARCH_CONTENT_SIZE}`)) {
+                    if (!resultNoteSet.hasNoteId(row.noteId)) {
+                        this.findInText(row, inputNoteSet, resultNoteSet);
+                    }
+                }
+            }
+
+            return resultNoteSet;
+        }
+
+        // Brute-force path: scan all notes (used when FTS5 unavailable or for non-*=* operators)
         for (const row of sql.iterateRows<SearchRow>(`
                 SELECT noteId, type, mime, content, isProtected
                 FROM notes JOIN blobs USING (blobId)
@@ -429,6 +512,66 @@ class NoteContentFulltextExp extends Expression {
         // Use shared optimized fuzzy matching logic
         return fuzzyMatchWord(token, word, FUZZY_SEARCH_CONFIG.MAX_EDIT_DISTANCE);
     }
+
+}
+
+export function processMindmapContent(content: string) {
+    let mindMapcontent;
+
+    try {
+        mindMapcontent = JSON.parse(content);
+    } catch (e) {
+        return "";
+    }
+
+    // Define interfaces for the JSON structure
+    interface MindmapNode {
+        id: string;
+        topic: string;
+        children: MindmapNode[]; // Recursive structure
+        direction?: number;
+        expanded?: boolean;
+    }
+
+    interface MindmapData {
+        nodedata: MindmapNode;
+        arrows: any[]; // If you know the structure, replace `any` with the correct type
+        summaries: any[];
+        direction: number;
+        theme: {
+            name: string;
+            type: string;
+            palette: string[];
+            cssvar: Record<string, string>; // Object with string keys and string values
+        };
+    }
+
+    // Recursive function to collect all topics
+    function collectTopics(node?: MindmapNode): string[] {
+        if (!node) {
+            return [];
+        }
+
+        // Collect the current node's topic
+        let topics = [node.topic];
+
+        // If the node has children, collect topics recursively
+        if (node.children && node.children.length > 0) {
+            for (const child of node.children) {
+                topics = topics.concat(collectTopics(child));
+            }
+        }
+
+        return topics;
+    }
+
+    // Start extracting from the root node
+    const topicsArray = collectTopics(mindMapcontent.nodedata);
+
+    // Combine topics into a single string
+    const topicsString = topicsArray.join(", ");
+
+    return normalize(topicsString.toString());
 }
 
 export default NoteContentFulltextExp;

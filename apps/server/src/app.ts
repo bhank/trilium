@@ -117,6 +117,14 @@ export default async function buildApp() {
     custom.register(app);
     error_handlers.register(app);
 
+    // initialize FTS5 full-text search index
+    const { beccaLoaded } = await import("./becca/becca_loader.js");
+    const fts5 = (await import("./services/fts5.js")).default;
+    const cls = (await import("./services/cls.js")).default;
+    beccaLoaded.then(() => {
+        cls.init(() => fts5.initialize());
+    });
+
     const { startSyncTimer } = await import("./services/sync.js");
     startSyncTimer();
 
