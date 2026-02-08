@@ -81,6 +81,11 @@ describe("preprocessNoteContent", () => {
         expect(result).toBe("");
     });
 
+    it("handles malformed canvas JSON without crashing", () => {
+        const result = preprocessNoteContent("not valid json {{{", "canvas", "application/json");
+        expect(result).toBe("");
+    });
+
     it("normalizes code content (lowercase + diacritics removal)", () => {
         const result = preprocessNoteContent(
             "function Résumé() { return true; }",

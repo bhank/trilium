@@ -60,23 +60,27 @@ export function preprocessNoteContent(content: string | Buffer, type: string, mi
     } else if (type === "mindMap" && mime === "application/json") {
         content = processMindmapContent(content);
     } else if (type === "canvas" && mime === "application/json") {
-        interface Element {
-            type: string;
-            text?: string;
-            id: string;
-            [key: string]: any;
-        }
+        try {
+            interface Element {
+                type: string;
+                text?: string;
+                id: string;
+                [key: string]: any;
+            }
 
-        const canvasContent = JSON.parse(content);
-        const elements = canvasContent.elements;
+            const canvasContent = JSON.parse(content);
+            const elements = canvasContent.elements;
 
-        if (Array.isArray(elements)) {
-            const texts = elements
-                .filter((element: Element) => element.type === "text" && element.text)
-                .map((element: Element) => element.text!);
+            if (Array.isArray(elements)) {
+                const texts = elements
+                    .filter((element: Element) => element.type === "text" && element.text)
+                    .map((element: Element) => element.text!);
 
-            content = normalize(texts.join(" "));
-        } else {
+                content = normalize(texts.join(" "));
+            } else {
+                content = "";
+            }
+        } catch {
             content = "";
         }
     }
@@ -129,18 +133,21 @@ class NoteContentFulltextExp extends Expression {
         if (this.operator === "*=*" && fts5.isReady()) {
             const candidateNoteIds = fts5.searchNoteIds(this.tokens);
 
-            // Verify FTS5 candidates with the existing findInText logic for accurate substring matching
-            for (const noteId of candidateNoteIds) {
-                if (!inputNoteSet.hasNoteId(noteId) || !(noteId in becca.notes)) continue;
+            // Filter to only candidates that are in the input set and becca
+            const validNoteIds = [...candidateNoteIds].filter(
+                (noteId) => inputNoteSet.hasNoteId(noteId) && noteId in becca.notes
+            );
 
-                const row = sql.getRowOrNull<SearchRow>(
-                    `SELECT noteId, type, mime, content, isProtected
-                     FROM notes JOIN blobs USING (blobId)
-                     WHERE noteId = ? AND isDeleted = 0`,
-                    [noteId]
-                );
+            // Batch-fetch content for all FTS5 candidates at once
+            if (validNoteIds.length > 0) {
+                sql.fillParamList(validNoteIds);
+                const rows = sql.getRows<SearchRow>(`
+                    SELECT noteId, type, mime, content, isProtected
+                    FROM notes JOIN blobs USING (blobId)
+                    WHERE noteId IN (SELECT paramId FROM param_list)
+                      AND isDeleted = 0`);
 
-                if (row) {
+                for (const row of rows) {
                     this.findInText(row, inputNoteSet, resultNoteSet);
                 }
             }

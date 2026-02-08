@@ -9,11 +9,14 @@ import { normalize } from "./utils.js";
 import { preprocessNoteContent } from "./search/expressions/note_content_fulltext.js";
 
 const SEARCHABLE_TYPES = new Set(["text", "code", "mermaid", "canvas", "mindMap"]);
+const SEARCHABLE_TYPES_SQL = Array.from(SEARCHABLE_TYPES).map((t) => `'${t}'`).join(", ");
 
 // Maximum content size for indexing (2MB, same as search)
 const MAX_INDEX_CONTENT_SIZE = 2 * 1024 * 1024;
 
-let fts5Available = false;
+// Batch size for rebuildIndex to avoid loading all content into memory at once
+const REBUILD_BATCH_SIZE = 500;
+
 let initialized = false;
 
 /**
@@ -45,16 +48,17 @@ function createTable(): void {
  * Returns true if FTS5 is available and the index has been initialized.
  */
 function isReady(): boolean {
-    return fts5Available && initialized;
+    return initialized;
 }
 
 /**
  * Escape a string for use in an FTS5 MATCH expression.
- * FTS5 special characters: " * ^ : ( ) AND OR NOT
+ * Removes FTS5 special characters and wraps the result so that
+ * reserved keywords (AND, OR, NOT, NEAR) are treated as literals.
  */
 function escapeFts5Token(token: string): string {
     // Remove FTS5 special characters that could cause parse errors
-    return token.replace(/["\*\^:\(\)]/g, " ").trim();
+    return token.replace(/["*^:()]/g, " ").trim();
 }
 
 /**
@@ -71,6 +75,8 @@ function searchNoteIds(tokens: string[]): Set<string> {
             .map((t) => normalize(t))
             .map((t) => escapeFts5Token(t))
             .filter((t) => t.length > 0)
+            // Wrapping each term in double quotes makes FTS5 treat it as a literal phrase,
+            // which neutralizes reserved keywords like AND, OR, NOT, NEAR.
             .map((t) => `"${t}"*`);
 
         if (matchTerms.length === 0) {
@@ -109,7 +115,8 @@ function indexNote(noteId: string): void {
 
     try {
         const row = sql.getRowOrNull<{ content: string | null }>(
-            `SELECT content FROM notes JOIN blobs USING (blobId) WHERE noteId = ? AND isDeleted = 0`,
+            `SELECT content FROM notes JOIN blobs USING (blobId)
+             WHERE noteId = ? AND isDeleted = 0 AND isProtected = 0`,
             [noteId]
         );
 
@@ -130,8 +137,10 @@ function indexNote(noteId: string): void {
             return;
         }
 
-        sql.execute(`DELETE FROM note_content_fts WHERE noteId = ?`, [noteId]);
-        sql.execute(`INSERT INTO note_content_fts (noteId, content) VALUES (?, ?)`, [noteId, processed]);
+        sql.transactional(() => {
+            sql.execute(`DELETE FROM note_content_fts WHERE noteId = ?`, [noteId]);
+            sql.execute(`INSERT INTO note_content_fts (noteId, content) VALUES (?, ?)`, [noteId, processed]);
+        });
     } catch (e: any) {
         log.error(`FTS5 indexNote error for ${noteId}: ${e.message}`);
     }
@@ -154,7 +163,7 @@ function removeNote(noteId: string): void {
 
 /**
  * Rebuild the entire FTS5 index from scratch.
- * Iterates all non-deleted, non-protected, searchable notes.
+ * Processes notes in batches to avoid loading all content into memory at once.
  */
 function rebuildIndex(): void {
     const start = Date.now();
@@ -162,18 +171,11 @@ function rebuildIndex(): void {
     try {
         sql.execute(`DELETE FROM note_content_fts`);
 
-        // Use getRows (not iterateRows) to fully read data before inserting,
-        // since better-sqlite3 doesn't allow interleaved queries on the same connection.
-        const rows = sql.getRows<{
-            noteId: string;
-            type: string;
-            mime: string;
-            content: string;
-            isProtected: number;
-        }>(`
-            SELECT noteId, type, mime, content, isProtected
+        // First, get the list of noteIds to index (lightweight query — no content).
+        const noteIds = sql.getColumn<string>(`
+            SELECT noteId
             FROM notes JOIN blobs USING (blobId)
-            WHERE type IN ('text', 'code', 'mermaid', 'canvas', 'mindMap')
+            WHERE type IN (${SEARCHABLE_TYPES_SQL})
               AND isDeleted = 0
               AND isProtected = 0
               AND LENGTH(content) < ${MAX_INDEX_CONTENT_SIZE}
@@ -181,22 +183,39 @@ function rebuildIndex(): void {
 
         let count = 0;
 
-        for (const row of rows) {
-            if (!row.content || typeof row.content !== "string") {
-                continue;
-            }
+        // Process in batches to avoid loading all content into memory at once.
+        for (let offset = 0; offset < noteIds.length; offset += REBUILD_BATCH_SIZE) {
+            const batchIds = noteIds.slice(offset, offset + REBUILD_BATCH_SIZE);
+            const placeholders = batchIds.map(() => "?").join(", ");
 
-            try {
-                const processed = preprocessNoteContent(row.content, row.type, row.mime);
-                if (processed) {
-                    sql.execute(
-                        `INSERT INTO note_content_fts (noteId, content) VALUES (?, ?)`,
-                        [row.noteId, processed]
-                    );
-                    count++;
+            const rows = sql.getRows<{
+                noteId: string;
+                type: string;
+                mime: string;
+                content: string;
+            }>(`
+                SELECT noteId, type, mime, content
+                FROM notes JOIN blobs USING (blobId)
+                WHERE noteId IN (${placeholders})
+            `, batchIds);
+
+            for (const row of rows) {
+                if (!row.content || typeof row.content !== "string") {
+                    continue;
                 }
-            } catch (e: any) {
-                log.error(`FTS5 index error for note ${row.noteId}: ${e.message}`);
+
+                try {
+                    const processed = preprocessNoteContent(row.content, row.type, row.mime);
+                    if (processed) {
+                        sql.execute(
+                            `INSERT INTO note_content_fts (noteId, content) VALUES (?, ?)`,
+                            [row.noteId, processed]
+                        );
+                        count++;
+                    }
+                } catch (e: any) {
+                    log.error(`FTS5 index error for note ${row.noteId}: ${e.message}`);
+                }
             }
         }
 
@@ -216,8 +235,7 @@ function initialize(): void {
         return;
     }
 
-    fts5Available = isFts5Available();
-    if (!fts5Available) {
+    if (!isFts5Available()) {
         log.info("FTS5: not available in this SQLite build, full-text search will use brute-force fallback");
         return;
     }
@@ -235,17 +253,13 @@ function initialize(): void {
         log.info("FTS5: initialized successfully");
     } catch (e: any) {
         log.error(`FTS5 initialization error: ${e.message}`);
-        fts5Available = false;
     }
 }
 
 // --- Event subscriptions for incremental index updates ---
-
-eventService.subscribe(eventService.NOTE_CONTENT_CHANGE, ({ entity }: { entity: { noteId: string } }) => {
-    if (isReady()) {
-        indexNote(entity.noteId);
-    }
-});
+// NOTE_CONTENT_CHANGE is not subscribed because ENTITY_CHANGED already fires
+// for all note saves (including content changes via _setContent → save()),
+// and subscribing to both would cause double indexing.
 
 eventService.subscribe(eventService.ENTITY_CHANGED, ({ entityName, entity }: { entityName: string; entity: any }) => {
     if (!isReady()) return;
@@ -298,5 +312,6 @@ export default {
     indexNote,
     removeNote,
     rebuildIndex,
-    initialize
+    initialize,
+    SEARCHABLE_TYPES
 };
