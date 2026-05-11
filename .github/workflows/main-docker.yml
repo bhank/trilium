@@ -238,12 +238,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to DockerHub
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.DOCKERHUB_REGISTRY }}
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # DockerHub publishing disabled on fork — no DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets.
+      # - name: Login to DockerHub
+      #   uses: docker/login-action@v4
+      #   with:
+      #     registry: ${{ env.DOCKERHUB_REGISTRY }}
+      #     username: ${{ secrets.DOCKERHUB_USERNAME }}
+      #     password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Docker meta
         id: meta
@@ -272,7 +273,6 @@ jobs:
         working-directory: /tmp/digests
         run: |
           GHCR_IMAGE="${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}"
-          DOCKERHUB_IMAGE="${{ env.DOCKERHUB_REGISTRY }}/${{ env.IMAGE_NAME }}"
 
           # Build -m flags for crane index append from digest files
           MANIFEST_ARGS=""
@@ -280,26 +280,20 @@ jobs:
             MANIFEST_ARGS="${MANIFEST_ARGS} -m ${GHCR_IMAGE}@sha256:${d}"
           done
 
-          # Create multi-arch manifest for each tag from metadata, plus copy to DockerHub
+          # Create multi-arch manifest for each tag from metadata (DockerHub copy disabled on fork)
           while IFS= read -r TAG; do
             echo "Creating manifest: ${TAG}"
             crane index append ${MANIFEST_ARGS} -t "${TAG}"
-
-            SUFFIX="${TAG#*:}"
-            echo "Copying to DockerHub: ${DOCKERHUB_IMAGE}:${SUFFIX}"
-            crane copy "${TAG}" "${DOCKERHUB_IMAGE}:${SUFFIX}"
           done <<< "${{ steps.meta.outputs.tags }}"
 
-          # For stable releases (tags without hyphens), also create stable + latest
+          # For stable releases (tags without hyphens), also create stable + latest on GHCR
           REF_NAME="${GITHUB_REF#refs/tags/}"
           if [[ "${GITHUB_REF}" == refs/tags/* && ! "${REF_NAME}" =~ - ]]; then
-            echo "Creating stable tags..."
+            echo "Creating stable tag..."
             crane index append ${MANIFEST_ARGS} -t "${GHCR_IMAGE}:stable"
-            crane copy "${GHCR_IMAGE}:stable" "${DOCKERHUB_IMAGE}:stable"
 
-            echo "Creating latest tags..."
+            echo "Creating latest tag..."
             crane copy "${GHCR_IMAGE}:stable" "${GHCR_IMAGE}:latest"
-            crane copy "${GHCR_IMAGE}:latest" "${DOCKERHUB_IMAGE}:latest"
           fi
 
       - name: Inspect manifests
@@ -308,6 +302,3 @@ jobs:
           REF_NAME="${REF_NAME#refs/tags/}"
           echo "=== GHCR ==="
           crane manifest "${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}:${REF_NAME}"
-          echo ""
-          echo "=== DockerHub ==="
-          crane manifest "${{ env.DOCKERHUB_REGISTRY }}/${{ env.IMAGE_NAME }}:${REF_NAME}"
